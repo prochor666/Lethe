@@ -40,21 +40,19 @@ class Storage
     */
     public static function copyFile($pathFrom, $pathTo)
     {
-        $status = false;
-        if(self::canRead($pathFrom) && self::canWrite(dirname($pathTo)) && self::isFile($pathFrom))
-        {
-            if(function_exists('copy'))
-            {
-                $status = copy($pathFrom, $pathTo);
-            }else{
-                $emz = file_get_contents($pathFrom);
-                $status = file_put_contents($pathTo, $emz);
-            }
-            umask(0000);
-            chmod($pathTo, self::defaultFilePermission());
-        }
-
-        return (bool)$status;
+        if (!self::deletionPath($pathFrom) || !self::isFile($pathFrom)
+            || !self::transferTarget($pathTo) || file_exists($pathTo) || is_link($pathTo)) { return false; }
+        $stat = lstat($pathFrom);
+        if (($stat['nlink'] ?? 1)>1) { return false; }
+        $input = fopen($pathFrom, 'rb');
+        if ($input === false) { return false; }
+        $output = @fopen($pathTo, 'xb');
+        if ($output === false) { fclose($input); return false; }
+        try {
+            if (!chmod($pathTo, self::defaultFilePermission())) { return false; }
+            $copied = stream_copy_to_stream($input, $output);
+            return $copied !== false && $copied === filesize($pathFrom) && fflush($output);
+        } finally { fclose($input); fclose($output); }
     }
 
     /**
@@ -240,12 +238,14 @@ class Storage
     */
     public static function moveDir($pathFrom, $pathTo)
     {
-        if(self::isDir($pathFrom))
-        {
-            return rename($pathFrom, $pathTo);
-        }
-
-        return false;
+        $plan = [];
+        if (!self::deletionTree($pathFrom, $plan) || !self::transferTarget($pathTo)
+            || !is_dir(dirname($pathTo)) || file_exists($pathTo) || is_link($pathTo)) { return false; }
+        $from = str_replace('\\', '/', realpath($pathFrom)).'/';
+        $to = str_replace('\\', '/', realpath(dirname($pathTo))).'/'.basename($pathTo).'/';
+        if (DIRECTORY_SEPARATOR === '\\') { $from = strtolower($from); $to = strtolower($to); }
+        if (strpos($to, $from) === 0) { return false; }
+        return rename($pathFrom, $pathTo);
     }
 
     /**
@@ -255,35 +255,49 @@ class Storage
     */
     public static function deleteDir($path)
     {
-        if(self::isDir($path) && self::isEmptyDir($path) )
-        {
-            return rmdir($path);
-
-        }elseif(self::isDir($path))
-        {
-            $handle = opendir($path);
-
-            while(false !== ( $file = readdir($handle)) )
-            {
-                if (( $file != '.' ) && ( $file != '..' ))
-                {
-                    if ( self::isDir($path . '/' . $file) )
-                    {
-                        $stat = self::deleteDir($path . '/' . $file);
-
-                    }elseif( self::isFile($path . '/' . $file) )
-                    {
-                        $stat = self::deleteFile($path . '/' . $file);
-                    }
-                }
-            }
-
-            closedir($handle);
-
-            return rmdir($path);
+        $plan = [];
+        // Validate the complete tree before deleting its first entry.
+        if (!self::deletionTree($path, $plan)) { return false; }
+        foreach ($plan as $entry) {
+            if (!self::deletionPath($entry[0])) { return false; }
+            if ($entry[1] ? !rmdir($entry[0]): !self::deleteFile($entry[0])) { return false; }
         }
+        return true;
+    }
 
-        return false;
+    private static function deletionPath($path)
+    {
+        clearstatcache(true, $path);
+        $real = realpath($path);
+        if ($real === false || is_link($path)) { return false; }
+        $expected = preg_replace('~/+~', '/', str_replace('\\', '/', $path));
+        if (!preg_match('~^(?:/|[A-Za-z]:/)~', $expected)) {
+            $expected = str_replace('\\', '/', getcwd()).'/'.$expected;
+        }
+        $expected = str_replace('/./', '/', $expected);
+        $expected = preg_replace('~/\.$~', '', $expected);
+        if (!preg_match('~^(?:[A-Za-z]:)?/$~', $expected)) { $expected = rtrim($expected, '/'); }
+        $actual = str_replace('\\', '/', $real);
+        return DIRECTORY_SEPARATOR === '\\' ? strcasecmp($expected, $actual) === 0: $expected === $actual;
+    }
+
+    private static function deletionTree($path, &$plan)
+    {
+        if (!self::deletionPath($path) || !self::isDir($path)) { return false; }
+        $entries = scandir($path);
+        if ($entries === false) { return false; }
+        foreach ($entries as $entry) {
+            if ($entry === '.' || $entry === '..') { continue; }
+            $child = $path.'/'.$entry;
+            if (!self::deletionPath($child)) { return false; }
+            if (is_dir($child)) {
+                if (!self::deletionTree($child, $plan)) { return false; }
+            } elseif (self::isFile($child)) {
+                $plan[] = [$child, false];
+            } else { return false; }
+        }
+        $plan[] = [$path, true];
+        return true;
     }
 
     /**
@@ -339,32 +353,57 @@ class Storage
     * @param string $pathTo
     * @return bool
     */
+    private static function transferTarget($path)
+    {
+        if (!is_string($path) || $path === '' || is_link($path)) { return false; }
+        if (file_exists($path)) { return self::deletionPath($path); }
+        $parent = dirname($path);
+        return $parent !== $path && self::transferTarget($parent)
+            && basename($path) !== '.' && basename($path) !== '..';
+    }
+
+    private static function transferLocation($path)
+    {
+        $tail = [];
+        while (!file_exists($path)) {
+            $tail[] = basename($path);
+            $path = dirname($path);
+        }
+        return str_replace('\\', '/', realpath($path)).($tail ? '/'.implode('/', array_reverse($tail)): '');
+    }
+
+    private static function transferDirectory($path)
+    {
+        if (is_dir($path)) { return self::deletionPath($path); }
+        if (!self::transferTarget($path) || !self::transferDirectory(dirname($path))) { return false; }
+        return mkdir($path, self::defaultDirPermission());
+    }
+
     public static function copyDir($pathFrom, $pathTo)
     {
-        $stat = self::isEmptyDir($pathFrom);
-
-        if(self::isDir($pathFrom))
-        {
-            $handle = opendir($pathFrom);
-            self::makeDir($pathTo);
-
-            while(false !== ( $file = readdir($handle)) )
-            {
-                if (( $file != '.' ) && ( $file != '..' ))
-                {
-                    if ( self::isDir($pathFrom . '/' . $file) )
-                    {
-                        $stat = self::copyDir($pathFrom . '/' . $file, $pathTo . '/' . $file);
-                    }elseif( self::isFile($pathFrom . '/' . $file) )
-                    {
-                        $stat = self::copyFile($pathFrom . '/' . $file, $pathTo . '/' . $file);
-                    }
-                }
-            }
-            closedir($handle);
+        $plan = [];
+        if (!self::deletionTree($pathFrom, $plan) || !self::transferTarget($pathTo)
+            || (file_exists($pathTo) && !is_dir($pathTo))) { return false; }
+        $realFrom = str_replace('\\', '/', realpath($pathFrom));
+        $absoluteTo = self::transferLocation($pathTo);
+        $comparisonFrom = $realFrom.'/'; $comparisonTo = rtrim($absoluteTo, '/').'/';
+        if (DIRECTORY_SEPARATOR === '\\') { $comparisonFrom = strtolower($comparisonFrom); $comparisonTo = strtolower($comparisonTo); }
+        if (strpos($comparisonTo, $comparisonFrom) === 0) { return false; }
+        // Preserve merging into existing directories, but never overwrite files.
+        foreach ($plan as $entry) {
+            $to = rtrim($pathTo, '/\\').substr($entry[0], strlen(rtrim($pathFrom, '/\\')));
+            if (!self::transferTarget($to) || (!$entry[1] && file_exists($to))
+                || ($entry[1] && file_exists($to) && !is_dir($to))) { return false; }
+            if (!$entry[1] && (lstat($entry[0])['nlink'] ?? 1)>1) { return false; }
         }
-
-        return $stat;
+        foreach (array_reverse($plan) as $entry) {
+            $to = rtrim($pathTo, '/\\').substr($entry[0], strlen(rtrim($pathFrom, '/\\')));
+            if (!self::deletionPath($entry[0]) || !self::transferTarget($to)) { return false; }
+            if ($entry[1]) {
+                if (!self::transferDirectory($to)) { return false; }
+            } elseif (!self::copyFile($entry[0], $to)) { return false; }
+        }
+        return true;
     }
 
     /**

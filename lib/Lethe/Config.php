@@ -380,7 +380,7 @@ class Config
         $config['system']['productName'] = 'Lethe';
 
         // System version
-        $config['system']['version'] = '0.10.4';
+        $config['system']['version'] = '0.10.6';
 
         // Code name
         $config['system']['productCodename'] = 'Catacombs';

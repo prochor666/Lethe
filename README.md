@@ -1,9 +1,22 @@
 Lethe
 =====
 
-PHP toolkit, version 0.10.4.
+PHP toolkit, version 0.10.6.
 
 Required: PHP 7.2 or later. Version 0.10.2 passed existing driver, native prepared-query, registry and missing-extension checks on PHP 7.2.24, 7.4.33, 8.3.32 and 8.5.12. Database checks used a disposable loopback MariaDB 12.0 instance; no application database was used.
+
+## Changes in 0.10.6
+
+- Preflight directory copies and moves, reject source/destination links and self-descendant targets, and propagate the first failure. Copy operations refuse existing files; copyDir can still merge into precreated directories used by installers.
+- copyFile uses exclusive destination creation and checks the stream result. moveFile remains a low-level rename operation for trusted callers, including upload replacement with its own path checks.
+- Standalone transfer regression: `php tests/lethe/storage-transfer-regression.php`; real temporary files/junctions and an injected stream failure, without application DB or network.
+
+## Changes in 0.10.5
+
+- Preflight the entire tree before recursive deletion and reject symlinks, directory junctions, noncanonical paths and unsupported filesystem entries.
+- Recheck each path before removal and return false on deletion failure. Relative paths remain supported; paths containing parent traversal are rejected.
+- This toolkit fix is independent of Warp CMS. API authorization and allowed deletion roots remain the consuming application's responsibility.
+- Standalone regression: `php tests/lethe/storage-directory-regression.php`. Uses its own temporary files and a real symlink or Windows junction, without a database or network. Path checks do not provide an atomic sandbox against concurrent filesystem writers.
 
 ## Changes in 0.10.4
 
